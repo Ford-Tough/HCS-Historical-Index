@@ -1,0 +1,27 @@
+# Box containers listed for the Tier 3 census (CLAUDE.md section 5).
+# root: ARCHIVED = PROJECTS-ARCHIVED (121673700037), PROJECTS = PROJECTS (128313864134)
+containers:
+  - {folder_id: "10999758133",  root: ARCHIVED, region_label: "401000 - TX", bucket: "top"}
+  - {folder_id: "121733266558", root: ARCHIVED, region_label: "403000 - MS", bucket: "top"}
+  - {folder_id: "121733725413", root: ARCHIVED, region_label: "404000 - NE", bucket: "top"}
+  - {folder_id: "121733761352", root: ARCHIVED, region_label: "405000 - SE", bucket: "top"}
+  - {folder_id: "11009094695",  root: ARCHIVED, region_label: "562000 - CA", bucket: "top"}
+  - {folder_id: "128314391457", root: PROJECTS, region_label: "401000 - TX", bucket: "top"}
+  - {folder_id: "143264543789", root: PROJECTS, region_label: "401000 - TX", bucket: "1) 2021-Archived Projects"}
+  - {folder_id: "208410701280", root: PROJECTS, region_label: "401000 - TX", bucket: "2) 2022-23 Archived"}
+  - {folder_id: "291764404114", root: PROJECTS, region_label: "401000 - TX", bucket: "3) 2024 Projects"}
+  - {folder_id: "128314410254", root: PROJECTS, region_label: "403000 - EC", bucket: "top"}
+  - {folder_id: "291768230081", root: PROJECTS, region_label: "403000 - EC", bucket: "1) Archived Projects 2022-2024"}
+  - {folder_id: "128313542374", root: PROJECTS, region_label: "404000 - NE", bucket: "top"}
+  - {folder_id: "291768952194", root: PROJECTS, region_label: "404000 - NE", bucket: "1) Archived Projects 2023-2024"}
+  - {folder_id: "128313773239", root: PROJECTS, region_label: "405000 - SE", bucket: "top"}
+  - {folder_id: "291767176007", root: PROJECTS, region_label: "405000 - SE", bucket: "1) Archived Projects 2023-2024"}
+  - {folder_id: "128313697694", root: PROJECTS, region_label: "562000 - CA", bucket: "top"}
+  - {folder_id: "291965624648", root: PROJECTS, region_label: "562000 - CA", bucket: "Archived"}
+
+# Subfolders of these containers that are themselves containers (skip as jobs).
+nested_container_ids: ["143264543789", "208410701280", "291764404114", "291768230081",
+                       "291768952194", "291767176007", "291965624648"]
+
+# Never ingest (CLAUDE.md section 5, danger file).
+deny_name_patterns: ["\\.har$"]

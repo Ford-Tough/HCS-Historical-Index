@@ -1,0 +1,74 @@
+"""Harvest Box MCP folder listings from a Claude Code session transcript.
+
+The Box MCP connector returns results to the agent, not to scripts. This pulls every
+successful list_folder_content_by_folder_id result out of the session transcript (JSONL)
+and writes it to cache/box/listings/{folder_id}_o{offset}.json so parsing never depends
+on hand-transcribed IDs.
+
+Usage: python src/harvest_box_listings.py <transcript.jsonl> [<transcript.jsonl> ...]
+"""
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "cache" / "box" / "listings"
+TOOL = "mcp__Box__list_folder_content_by_folder_id"
+
+
+def result_text(content):
+    if isinstance(content, str):
+        return content
+    parts = []
+    for c in content or []:
+        if isinstance(c, dict) and c.get("type") == "text":
+            parts.append(c.get("text", ""))
+    return "".join(parts)
+
+
+def harvest(path):
+    calls, saved = {}, 0
+    for line in open(path, encoding="utf-8"):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        msg = rec.get("message") or {}
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") == TOOL:
+                calls[block["id"]] = block.get("input", {})
+            elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
+                inp = calls[block["tool_use_id"]]
+                text = result_text(block.get("content"))
+                if block.get("is_error") or not text.lstrip().startswith("{"):
+                    continue
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if "entries" not in data:
+                    continue
+                fid, off = inp.get("folder_id"), int(inp.get("offset", 0) or 0)
+                payload = {
+                    "folder_id": fid,
+                    "offset": off,
+                    "limit": inp.get("limit"),
+                    "harvested_at": datetime.now(timezone.utc).isoformat(),
+                    "transcript_ts": rec.get("timestamp"),
+                    "result": data,
+                }
+                (OUT / f"{fid}_o{off}.json").write_text(json.dumps(payload, indent=1))
+                saved += 1
+    return saved
+
+
+if __name__ == "__main__":
+    OUT.mkdir(parents=True, exist_ok=True)
+    total = sum(harvest(p) for p in sys.argv[1:])
+    print(f"saved {total} listing results to {OUT}")

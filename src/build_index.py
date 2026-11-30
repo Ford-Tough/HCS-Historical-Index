@@ -1,0 +1,443 @@
+"""Merge the Box census and cached Procore pulls into SQLite and an Excel view.
+
+Inputs:  cache/box/census_jobs.json, cache/procore/**.json
+Outputs: index/hcs_project_index.sqlite, index/HCS_Project_Index.xlsx
+
+Rules (CLAUDE.md section 8): every value carries a source_ref; nothing is guessed. Values
+that only come from folder-name keywords are marked as hints with confidence "low".
+Procore placeholder values of 1.0 (used on overhead and unpriced projects) are dropped.
+"""
+import json
+import re
+import sqlite3
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+ROOT = Path(__file__).resolve().parents[1]
+BOX = ROOT / "cache" / "box"
+PC = ROOT / "cache" / "procore"
+OUT = ROOT / "index"
+NAVY, GOLD = "16264A", "C9A24B"
+
+SCHEMA = """
+CREATE TABLE projects (
+  job_number TEXT PRIMARY KEY, job_name TEXT, name_aliases TEXT, region_code TEXT,
+  location_city_state TEXT, location_source TEXT, park_code TEXT, building TEXT,
+  client_entity TEXT, client_entity_source TEXT, procore_owner_type TEXT, contract_type TEXT, owner_or_tenant TEXT, project_type TEXT, project_type_confidence TEXT,
+  type_keywords TEXT, delivery_role TEXT, delivery_role_confidence TEXT,
+  building_sf REAL, site_acres REAL, contract_value_original REAL, contract_value_final REAL,
+  contract_value_source TEXT, start_date TEXT, substantial_completion_date TEXT, duration_days INTEGER,
+  date_source TEXT, architect TEXT, civil_engineer TEXT,
+  procore_project_id INTEGER, procore_name TEXT, procore_active INTEGER, procore_stage TEXT,
+  procore_delivery_method TEXT, procore_work_scope TEXT,
+  box_folder_ids TEXT, box_root_bucket TEXT, box_folder_count INTEGER,
+  template_version TEXT, closeout_signal TEXT,
+  in_box INTEGER, in_procore INTEGER, completeness_score REAL, tiers_done TEXT, flags TEXT, notes TEXT
+);
+CREATE TABLE trade_buyouts (
+  id INTEGER PRIMARY KEY, job_number TEXT, cost_code TEXT, trade TEXT, vendor TEXT,
+  commitment_type TEXT, commitment_number TEXT, status TEXT, original_value REAL, final_value REAL,
+  value_per_sf REAL, scope_inclusions TEXT, scope_exclusions TEXT, source_ref TEXT
+);
+CREATE TABLE budget_lines (
+  id INTEGER PRIMARY KEY, job_number TEXT, cost_code TEXT, cost_code_name TEXT, division TEXT,
+  line_item_type TEXT, original_budget REAL, approved_changes REAL, revised_budget REAL,
+  committed_costs REAL, direct_costs REAL, source_ref TEXT
+);
+CREATE TABLE change_orders (
+  id INTEGER PRIMARY KEY, job_number TEXT, level TEXT, number TEXT, title TEXT, status TEXT,
+  scope TEXT, cost_code TEXT, trade TEXT, vendor TEXT, amount REAL, procore_reason TEXT,
+  cause_category TEXT, confidence TEXT, ce_series TEXT, description TEXT, date TEXT, source_ref TEXT
+);
+CREATE TABLE lessons_learned (
+  id INTEGER PRIMARY KEY, job_number TEXT, trade TEXT, phase TEXT, category TEXT, lesson TEXT,
+  recommended_action TEXT, source_ref TEXT
+);
+CREATE TABLE sources (
+  source_ref TEXT PRIMARY KEY, system TEXT, id TEXT, path_or_endpoint TEXT, retrieved_at TEXT
+);
+"""
+
+# Conservative cause mapping from the Procore change reason text. Unmapped reasons stay
+# "other" with low confidence; the original reason text is always kept.
+CAUSE_MAP = [
+    # Exact Procore reason names first, so broad patterns below do not capture them.
+    (re.compile(r"^design development$", re.I), "design development (scope evolution)"),
+    (re.compile(r"^backcharge$", re.I), "backcharge"),
+    (re.compile(r"owner|client|tenant|landlord|scope (add|change)|enhancement", re.I), "owner change"),
+    (re.compile(r"design|error|omission|drawing|architect|engineer|coordination", re.I), "design error or omission"),
+    (re.compile(r"unforeseen|unknown|concealed|existing condition|site condition|soil|rock|weather", re.I),
+     "unforeseen condition"),
+    (re.compile(r"buyout|missed|scope gap|exclu", re.I), "missed scope or buyout gap"),
+    (re.compile(r"code|ahj|city|inspector|permit|jurisdiction|fire marshal", re.I), "code or AHJ"),
+    (re.compile(r"schedule|acceler|overtime|delay", re.I), "schedule or acceleration"),
+    (re.compile(r"allowance", re.I), "allowance reconciliation"),
+    (re.compile(r"contingency", re.I), "contingency use"),
+]
+
+
+def money(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f in (0.0, 1.0) and v is not None and f == 1.0 else f
+
+
+def real_money(v):
+    """Drop Procore's 1.0 placeholder but keep genuine zeros."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f == 1.0 else f
+
+
+def load_pc(pid, name):
+    f = PC / str(pid) / f"{name}.json"
+    if not f.exists():
+        return None, None
+    d = json.loads(f.read_text())
+    return d, f"procore:{pid}:{name}"
+
+
+def name_of(x, *keys):
+    for k in keys:
+        if isinstance(x, dict) and x.get(k) not in (None, ""):
+            return x[k]
+    return None
+
+
+RELEASE_RE = re.compile(r"scope release|full release|early release|release package|\bGMP\b|"
+                        r"contract reconciliation|final reconciliation|buyout savings", re.I)
+
+
+def cause_of(reason_text, title=None):
+    # Contract releases and GMP reconciliations set the contract; they are not changes.
+    if title and RELEASE_RE.search(title):
+        return "contract release or GMP reconciliation", "medium (title)"
+    if not reason_text:
+        return None, None
+    for rx, cat in CAUSE_MAP:
+        if rx.search(reason_text):
+            return cat, "medium"
+    return "other", "low"
+
+
+def ce_series(num):
+    try:
+        n = int(re.sub(r"\D", "", str(num))[:4] or -1)
+    except ValueError:
+        return None
+    if n < 0:
+        return None
+    # Process Manual section 26: CE 1-499 PCOs, 500-899 sub-only SCOs, 900+ internal.
+    return "1-499 owner PCO" if n < 500 else ("500-899 sub only" if n < 900 else "900+ internal")
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    db_path = OUT / "hcs_project_index.sqlite"
+    if db_path.exists():
+        db_path.unlink()
+    db = sqlite3.connect(db_path)
+    db.executescript(SCHEMA)
+    now = datetime.now(timezone.utc).isoformat()
+    sources = {}
+
+    def src(ref, system, ident, path, retrieved):
+        sources.setdefault(ref, (ref, system, str(ident), path, retrieved))
+        return ref
+
+    census = json.loads((BOX / "census_jobs.json").read_text())
+    jobs = {j["job_number"]: j for j in census}
+
+    pc_list_doc = json.loads((PC / "_company" / "projects_v1_all.json").read_text())
+    pc_projects = pc_list_doc["data"] if isinstance(pc_list_doc, dict) else pc_list_doc
+    pc_by_num = {}
+    for p in pc_projects:
+        num = str(p.get("project_number") or "").strip()
+        if num:
+            pc_by_num.setdefault(num, []).append(p)
+
+    all_nums = sorted(set(jobs) | set(pc_by_num))
+    rows = []
+    for num in all_nums:
+        j = jobs.get(num)
+        pcs = pc_by_num.get(num, [])
+        pc = pcs[0] if pcs else None
+        flags = list(j["flags"]) if j else []
+        if len(pcs) > 1:
+            flags.append("multiple Procore projects share this number: " + ", ".join(str(p["id"]) for p in pcs))
+        r = {k: None for k in ["job_name", "name_aliases", "region_code", "location_city_state", "location_source",
+                               "park_code", "building", "client_entity", "client_entity_source",
+                               "procore_owner_type", "contract_type", "owner_or_tenant", "project_type",
+                               "project_type_confidence", "type_keywords", "delivery_role",
+                               "delivery_role_confidence", "building_sf", "site_acres", "contract_value_original",
+                               "contract_value_final", "contract_value_source", "start_date",
+                               "substantial_completion_date", "duration_days", "date_source", "architect",
+                               "civil_engineer", "procore_project_id", "procore_name", "procore_active",
+                               "procore_stage", "procore_delivery_method", "procore_work_scope", "box_folder_ids",
+                               "box_root_bucket", "box_folder_count", "template_version", "closeout_signal",
+                               "completeness_score", "tiers_done", "notes"]}
+        r["job_number"] = num
+        r["client_entity"] = "unknown"
+        tiers = []
+        if j:
+            tiers.append("T3")
+            r.update(job_name=j["job_name"], name_aliases=" | ".join(j["name_aliases"]) or None,
+                     region_code=j["region_code"], park_code=j["park_code"], building=j["building_hint"],
+                     type_keywords=", ".join(j["type_keywords"]) or None,
+                     box_folder_ids=", ".join(f["folder_id"] for f in j["box_folders"]),
+                     box_root_bucket=" | ".join(sorted({f"{f['root']}/{f['region_label']}/{f['bucket']}"
+                                                         for f in j["box_folders"]})),
+                     box_folder_count=len(j["box_folders"]))
+            if j["location_in_name"]:
+                r["location_city_state"], r["location_source"] = j["location_in_name"], "box folder name"
+            kws = [k for k in j["type_keywords"] if k not in ("expansion", "repairs")]
+            if kws:
+                r["project_type"] = kws[0] if len(kws) == 1 else " / ".join(kws)
+                r["project_type_confidence"] = "low (folder name keyword)"
+            if j["delivery_role_hint"]:
+                r["delivery_role"], r["delivery_role_confidence"] = j["delivery_role_hint"], "low (folder name)"
+            for f in j["box_folders"]:
+                src(f"box:{f['folder_id']}", "box", f["folder_id"], f"{f['root']}/{f['region_label']}/{f['bucket']}/"
+                    f"{f['raw_name']}", now)
+        else:
+            r["region_code"] = num[:3]
+            flags.append("in Procore but no Box folder found in the census containers")
+
+        if pc:
+            pid = pc["id"]
+            tiers.append("T1")
+            det, ref = load_pc(pid, "project")
+            d = det["data"] if det and det.get("status") == 200 else pc
+            if ref:
+                src(ref, "procore", pid, det["path"], det["retrieved_at"])
+            else:
+                ref = "procore:_company:projects_v1_all"
+                src(ref, "procore", "projects", "/rest/v1.0/projects", pc_list_doc.get("retrieved_at"))
+            stage = d.get("project_stage") or d.get("stage")
+            r.update(procore_project_id=pid, procore_name=d.get("name"), procore_active=int(bool(d.get("active"))),
+                     procore_stage=name_of(stage, "name") if isinstance(stage, dict) else stage,
+                     procore_delivery_method=d.get("delivery_method"), procore_work_scope=d.get("work_scope"))
+            if not r["job_name"]:
+                r["job_name"] = d.get("name")
+            elif j:
+                words = lambda t: {w for w in re.findall(r"[a-z0-9]+", (t or "").lower()) if len(w) > 2}
+                box_words = set().union(*[words(n) for n in j["name_aliases"]]) if j["name_aliases"] else set()
+                if box_words and not (box_words & words(d.get("name"))):
+                    flags.append(f"name mismatch: Box '{j['job_name']}' vs Procore '{d.get('name')}' "
+                                 "(possible reused job number)")
+            # Client entity from Procore's owner type field. Mapped only on explicit name prefixes;
+            # anything else keeps the raw value and stays "unknown" for the mapped field.
+            ot = name_of(d.get("project_owner_type") or {}, "name") if isinstance(d.get("project_owner_type"), dict) else None
+            r["procore_owner_type"] = ot
+            if ot:
+                if re.match(r"hillwood investment properties|\bHIP\b", ot, re.I):
+                    r["client_entity"] = "HIP"
+                elif re.match(r"hillwood properties", ot, re.I):
+                    r["client_entity"] = "HP"
+                elif re.match(r"alliance\s*texas", ot, re.I):
+                    r["client_entity"] = "AllianceTexas"
+                elif re.match(r"third|3rd|private|other", ot, re.I):
+                    r["client_entity"] = "third party"
+                r["client_entity_source"] = f"{ref} (project_owner_type)"
+            bt = d.get("project_bid_type")
+            r["contract_type"] = name_of(bt, "name") if isinstance(bt, dict) else None
+            city, st = d.get("city"), d.get("state_code")
+            if city or st:
+                r["location_city_state"] = ", ".join(x for x in [city, st] if x)
+                r["location_source"] = ref
+            sd = d.get("actual_start_date") or d.get("start_date")
+            cd = d.get("completion_date") or d.get("projected_finish_date")
+            r["start_date"], r["substantial_completion_date"] = sd, cd
+            if sd or cd:
+                r["date_source"] = ref + " (project start/completion fields; not verified against SC letter)"
+            try:
+                r["duration_days"] = (date.fromisoformat(cd[:10]) - date.fromisoformat(sd[:10])).days
+            except (TypeError, ValueError):
+                pass
+            sqft = name_of(d, "square_feet", "square_footage")
+            if sqft not in (None, 0, 1):
+                r["building_sf"] = float(sqft)
+
+            pcs_doc, pref = load_pc(pid, "prime_contracts")
+            if pcs_doc and pcs_doc.get("status") == 200 and isinstance(pcs_doc["data"], list) and pcs_doc["data"]:
+                src(pref, "procore", pid, pcs_doc["path"], pcs_doc["retrieved_at"])
+                # grand_total is the original contract value; revised includes approved PCCOs.
+                orig = sum(real_money(x.get("grand_total")) or 0
+                           for x in pcs_doc["data"] if (x.get("status") or "").lower() not in ("void",))
+                rev = sum(real_money(x.get("revised_contract_amount")) or 0 for x in pcs_doc["data"])
+                r["contract_value_original"] = orig or None
+                r["contract_value_final"] = rev or None
+                r["contract_value_source"] = pref
+                arch = name_of(pcs_doc["data"][0].get("architect") or {}, "name")
+                r["architect"] = arch
+                own = name_of(pcs_doc["data"][0].get("vendor") or pcs_doc["data"][0].get("owner") or {}, "name")
+                r["owner_or_tenant"] = own
+            else:
+                flags.append("no prime contract returned by Procore")
+
+            # Budget lines
+            bl, bref = load_pc(pid, "budget_line_items")
+            if bl and bl.get("status") == 200 and isinstance(bl["data"], list):
+                src(bref, "procore", pid, bl["path"], bl["retrieved_at"])
+                for x in bl["data"]:
+                    cc = x.get("cost_code") or {}
+                    db.execute("INSERT INTO budget_lines (job_number,cost_code,cost_code_name,division,line_item_type,"
+                               "original_budget,approved_changes,revised_budget,committed_costs,direct_costs,source_ref)"
+                               " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                               (num, cc.get("full_code") or cc.get("code"), cc.get("name"),
+                                name_of(x.get("division") or {}, "name") if isinstance(x.get("division"), dict)
+                                else x.get("division"),
+                                name_of(x.get("line_item_type") or {}, "name") if isinstance(x.get("line_item_type"),
+                                                                                         dict) else x.get("line_item_type"),
+                                real_money(x.get("original_budget_amount")), real_money(x.get("approved_budget_changes")),
+                                real_money(x.get("revised_budget") or x.get("projected_budget")),
+                                real_money(x.get("committed_costs")), real_money(x.get("direct_costs")),
+                                f"{bref}#id={x.get('id')}"))
+
+            # Commitments
+            ncommit = 0
+            for name, ctype in (("work_order_contracts", "subcontract"), ("purchase_order_contracts", "PO")):
+                cdoc, cref = load_pc(pid, name)
+                if cdoc and cdoc.get("status") == 200 and isinstance(cdoc["data"], list):
+                    src(cref, "procore", pid, cdoc["path"], cdoc["retrieved_at"])
+                    for x in cdoc["data"]:
+                        ncommit += 1
+                        db.execute("INSERT INTO trade_buyouts (job_number,cost_code,trade,vendor,commitment_type,"
+                                   "commitment_number,status,original_value,final_value,value_per_sf,scope_inclusions,"
+                                   "scope_exclusions,source_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   (num, None, x.get("title"), name_of(x.get("vendor") or {}, "name"), ctype,
+                                    x.get("number"), x.get("status"), real_money(x.get("grand_total")),
+                                    real_money(x.get("revised_contract_amount") or x.get("grand_total")), None,
+                                    x.get("inclusions"), x.get("exclusions"), f"{cref}#id={x.get('id')}"))
+            if ncommit == 0:
+                flags.append("Procore returned no commitments (likely private contracts; see permissions note)")
+
+            # Change events and line items
+            ce, ceref = load_pc(pid, "change_events")
+            if ce and ce.get("status") == 200 and isinstance(ce["data"], list):
+                src(ceref, "procore", pid, ce["path"], ce["retrieved_at"])
+                for x in ce["data"]:
+                    reason = name_of(x.get("change_order_change_reason") or {}, "change_reason", "name") \
+                        if isinstance(x.get("change_order_change_reason"), dict) else x.get("change_order_change_reason")
+                    cat, conf = cause_of(reason, x.get("title"))
+                    lis = x.get("change_event_line_items") or []
+                    amt = None
+                    # Owner-side value per Procore line item; falls back to latest cost when no revenue.
+                    vals = [real_money(li.get("latest_revenue_amount") or li.get("revenue_rom_amount")
+                                       or li.get("latest_cost_amount")) for li in lis if not li.get("is_markup_summary")]
+                    if any(v is not None for v in vals):
+                        amt = sum(v for v in vals if v is not None)
+                    codes = sorted({(li.get("cost_code") or {}).get("full_code") or "" for li in lis} - {""})
+                    vendors = sorted({name_of(li.get("vendor") or {}, "name") or "" for li in lis} - {""})
+                    db.execute("INSERT INTO change_orders (job_number,level,number,title,status,scope,cost_code,trade,"
+                               "vendor,amount,procore_reason,cause_category,confidence,ce_series,description,date,"
+                               "source_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (num, "change event", x.get("alphanumeric_number") or x.get("number"), x.get("title"),
+                                name_of(x.get("change_event_status") or {}, "name") if isinstance(
+                                    x.get("change_event_status"), dict) else x.get("status"),
+                                x.get("event_scope"), "; ".join(codes) or None, None, "; ".join(vendors) or None, amt,
+                                reason, cat, conf, ce_series(x.get("number")), x.get("description"),
+                                (x.get("created_at") or "")[:10] or None, f"{ceref}#id={x.get('id')}"))
+
+            for name, level in (("potential_change_orders", "PCO"), ("change_order_packages", "CCO"),
+                                ("commitment_change_orders", "SCO")):
+                doc, ref2 = load_pc(pid, name)
+                if not (doc and doc.get("status") == 200 and isinstance(doc["data"], list)):
+                    continue
+                src(ref2, "procore", pid, doc["path"], doc["retrieved_at"])
+                for x in doc["data"]:
+                    reason = x.get("change_reason")
+                    if isinstance(reason, dict):
+                        reason = name_of(reason, "change_reason", "name")
+                    cat, conf = cause_of(reason, x.get("title"))
+                    db.execute("INSERT INTO change_orders (job_number,level,number,title,status,scope,cost_code,trade,"
+                               "vendor,amount,procore_reason,cause_category,confidence,ce_series,description,date,"
+                               "source_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (num, level, x.get("number"), x.get("title"), x.get("status"), None, None, None,
+                                name_of(x.get("vendor") or {}, "name") if isinstance(x.get("vendor"), dict) else None,
+                                real_money(x.get("grand_total")), reason, cat, conf, None, x.get("description"),
+                                (x.get("created_at") or "")[:10] or None, f"{ref2}#id={x.get('id')}"))
+        r["procore_project_id"] = r["procore_project_id"]
+        r["in_box"], r["in_procore"] = int(bool(j)), int(bool(pc))
+        r["tiers_done"] = ", ".join(tiers)
+        r["flags"] = "; ".join(flags) or None
+        scored = ["job_name", "region_code", "project_type", "location_city_state", "contract_value_original",
+                  "start_date", "substantial_completion_date", "building_sf", "client_entity", "procore_project_id"]
+        r["completeness_score"] = round(sum(1 for k in scored if r.get(k) not in (None, "unknown")) / len(scored), 2)
+        rows.append(r)
+
+    cols = [c[1] for c in db.execute("PRAGMA table_info(projects)")]
+    db.executemany(f"INSERT INTO projects ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                   [[r.get(c) for c in cols] for r in rows])
+    db.executemany("INSERT INTO sources VALUES (?,?,?,?,?)", list(sources.values()))
+    db.commit()
+    write_xlsx(db)
+    for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
+        print(t, db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+
+
+README_ROWS = [
+    ("What this is", "Phase A historical project index for HCS. One row per job number in the projects tab, "
+                     "built from Box folder names (Tier 3) and Procore records (Tier 1)."),
+    ("Built", None),
+    ("Source of truth", "index/hcs_project_index.sqlite. This workbook is a generated view; edit the source, "
+                        "not this file."),
+    ("source_ref format", "box:{folder_id} for a Box folder; procore:{project_id}:{endpoint}#id={record_id} for a "
+                          "Procore record. The Sources tab maps each ref to its path or endpoint."),
+    ("Confidence", "Values from folder-name keywords are marked low confidence. Cause categories are mapped "
+                   "conservatively from the Procore change reason text; the original reason is kept."),
+    ("Placeholders", "Procore uses 1.0 as a placeholder value on overhead and unpriced projects. Those are "
+                     "dropped and left blank."),
+    ("Known gaps", "Procore commitments return no rows for the service account (likely private contracts). "
+                   "Only 72 Procore projects are visible, mostly current jobs. client_entity is unknown until "
+                   "documents are read. Closeout signal and template version need per-job Box listings (Tier 2)."),
+    ("Sensitivity", "Contains subcontractor and owner pricing. Keep in restricted locations only. Never share "
+                    "with subcontractors."),
+]
+
+
+def write_xlsx(db):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "README"
+    ws["A1"] = "HCS Historical Project Index"
+    ws["A1"].font = Font(name="Helvetica", size=18, bold=True, color=NAVY)
+    ws.row_dimensions[2].height = 4
+    for c in ("A2", "B2"):
+        ws[c].fill = PatternFill("solid", fgColor=GOLD)
+    for i, (k, v) in enumerate(README_ROWS, start=4):
+        if v is None:
+            v = datetime.now().strftime("%Y-%m-%d %H:%M")
+        ws.cell(i, 1, k).font = Font(name="Helvetica", bold=True, color=NAVY)
+        c = ws.cell(i, 2, v)
+        c.font = Font(name="Helvetica")
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 110
+    for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
+        cur = db.execute(f"SELECT * FROM {t}")
+        names = [d[0] for d in cur.description]
+        s = wb.create_sheet(t)
+        s.append(names)
+        for cell in s[1]:
+            cell.font = Font(name="Helvetica", bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor=NAVY)
+        for row in cur:
+            s.append(list(row))
+        s.freeze_panes = "A2"
+        s.auto_filter.ref = s.dimensions
+        for i, n in enumerate(names, 1):
+            s.column_dimensions[get_column_letter(i)].width = min(45, max(10, len(n) + 2))
+    wb.save(OUT / "HCS_Project_Index.xlsx")
+
+
+if __name__ == "__main__":
+    main()

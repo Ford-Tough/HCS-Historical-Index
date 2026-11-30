@@ -1,0 +1,10 @@
+# Credentials
+.env
+*.env
+# Raw data and outputs: sub pricing is sensitive, never commit
+cache/
+index/
+ledger/
+*.har
+__pycache__/
+*.pyc
