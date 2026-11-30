@@ -318,7 +318,7 @@ def main():
                                     real_money(x.get("revised_contract_amount") or x.get("grand_total")), None,
                                     x.get("inclusions"), x.get("exclusions"), f"{cref}#id={x.get('id')}"))
             if ncommit == 0:
-                flags.append("Procore returned no commitments (likely private contracts; see permissions note)")
+                flags.append("Procore returned no commitments (private contracts hidden from the service account)")
 
             # Change events and line items
             ce, ceref = load_pc(pid, "change_events")
@@ -389,14 +389,17 @@ README_ROWS = [
                      "built from Box folder names (Tier 3) and Procore records (Tier 1)."),
     ("Built", None),
     ("Source of truth", "index/hcs_project_index.sqlite. This workbook is a generated view; edit the source, "
-                        "not this file."),
+                        "not this file. Procore budget lines are in the companion file "
+                        "HCS_Project_Index_Budget_Lines.xlsx."),
     ("source_ref format", "box:{folder_id} for a Box folder; procore:{project_id}:{endpoint}#id={record_id} for a "
                           "Procore record. The Sources tab maps each ref to its path or endpoint."),
     ("Confidence", "Values from folder-name keywords are marked low confidence. Cause categories are mapped "
                    "conservatively from the Procore change reason text; the original reason is kept."),
     ("Placeholders", "Procore uses 1.0 as a placeholder value on overhead and unpriced projects. Those are "
                      "dropped and left blank."),
-    ("Known gaps", "Procore commitments return no rows for the service account (likely private contracts). "
+    ("Known gaps", "Procore returns only non-private commitments to the service account (2 of all commitments, "
+                   "both on 405013). Private subcontracts and POs are hidden until the account gets Admin on "
+                   "Commitments or is added to each private list. "
                    "Only 72 Procore projects are visible, mostly current jobs. client_entity is unknown until "
                    "documents are read. Closeout signal and template version need per-job Box listings (Tier 2)."),
     ("Sensitivity", "Contains subcontractor and owner pricing. Keep in restricted locations only. Never share "
@@ -422,21 +425,31 @@ def write_xlsx(db):
         c.alignment = Alignment(wrap_text=True, vertical="top")
     ws.column_dimensions["A"].width = 22
     ws.column_dimensions["B"].width = 110
-    for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
-        cur = db.execute(f"SELECT * FROM {t}")
-        names = [d[0] for d in cur.description]
-        s = wb.create_sheet(t)
-        s.append(names)
-        for cell in s[1]:
-            cell.font = Font(name="Helvetica", bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor=NAVY)
-        for row in cur:
-            s.append(list(row))
-        s.freeze_panes = "A2"
-        s.auto_filter.ref = s.dimensions
-        for i, n in enumerate(names, 1):
-            s.column_dimensions[get_column_letter(i)].width = min(45, max(10, len(n) + 2))
+    for t in ["projects", "trade_buyouts", "change_orders", "lessons_learned", "sources"]:
+        add_sheet(wb, db, t)
     wb.save(OUT / "HCS_Project_Index.xlsx")
+    # Budget lines go in a companion workbook so each file stays under the 1 MB OneDrive
+    # connector upload limit.
+    wb2 = Workbook()
+    wb2.remove(wb2.active)
+    add_sheet(wb2, db, "budget_lines")
+    wb2.save(OUT / "HCS_Project_Index_Budget_Lines.xlsx")
+
+
+def add_sheet(wb, db, t):
+    cur = db.execute(f"SELECT * FROM {t}")
+    names = [d[0] for d in cur.description]
+    s = wb.create_sheet(t)
+    s.append(names)
+    for cell in s[1]:
+        cell.font = Font(name="Helvetica", bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor=NAVY)
+    for row in cur:
+        s.append(list(row))
+    s.freeze_panes = "A2"
+    s.auto_filter.ref = s.dimensions
+    for i, n in enumerate(names, 1):
+        s.column_dimensions[get_column_letter(i)].width = min(45, max(10, len(n) + 2))
 
 
 if __name__ == "__main__":
