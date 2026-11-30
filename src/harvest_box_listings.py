@@ -18,6 +18,8 @@ OUT = ROOT / "cache" / "box" / "listings"
 TOOL = "mcp__Box__list_folder_content_by_folder_id"
 CONTENT_TOOL = "mcp__Box__get_file_content"
 SEARCH_TOOL = "mcp__Box__search_files_keyword"
+DETAILS_TOOL = "mcp__Box__get_folder_details"
+DETAILS = ROOT / "cache" / "box" / "folder_details"
 FILES = ROOT / "cache" / "box" / "files"
 SEARCHES = ROOT / "cache" / "box" / "searches"
 SAVED_RE = __import__("re").compile(r"Output has been saved to (\S+?\.txt)")
@@ -47,13 +49,23 @@ def harvest(path):
         for block in content:
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "tool_use" and block.get("name") in (TOOL, CONTENT_TOOL, SEARCH_TOOL):
+            if block.get("type") == "tool_use" and block.get("name") in (TOOL, CONTENT_TOOL, SEARCH_TOOL, DETAILS_TOOL):
                 calls[block["id"]] = (block.get("name"), block.get("input", {}))
             elif block.get("type") == "tool_result" and block.get("tool_use_id") in calls:
                 name, inp = calls[block["tool_use_id"]]
                 text = result_text(block.get("content"))
                 if name == CONTENT_TOOL:
                     saved += save_content(inp, text)
+                    continue
+                if name == DETAILS_TOOL:
+                    try:
+                        det = json.loads(text)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    DETAILS.mkdir(parents=True, exist_ok=True)
+                    (DETAILS / f"{inp.get('folder_id')}.json").write_text(json.dumps(
+                        {"input": inp, "transcript_ts": rec.get("timestamp"), "result": det}, indent=1))
+                    saved += 1
                     continue
                 if name == SEARCH_TOOL:
                     saved += save_search(inp, text, rec)

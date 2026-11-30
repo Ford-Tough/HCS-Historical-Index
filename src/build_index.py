@@ -37,7 +37,8 @@ CREATE TABLE projects (
   procore_project_id INTEGER, procore_name TEXT, procore_active INTEGER, procore_stage TEXT,
   procore_delivery_method TEXT, procore_work_scope TEXT,
   box_folder_ids TEXT, box_root_bucket TEXT, box_folder_count INTEGER,
-  template_version TEXT, closeout_signal TEXT,
+  template_version TEXT, closeout_layout TEXT, closeout_signal TEXT, closeout_bytes INTEGER,
+  done_done_found INTEGER,
   in_box INTEGER, in_procore INTEGER, completeness_score REAL, tiers_done TEXT, flags TEXT, notes TEXT
 );
 CREATE TABLE trade_buyouts (
@@ -71,8 +72,24 @@ CREATE TABLE bid_tab_items (
   qty REAL, unit_cost REAL, total REAL, note TEXT, source_ref TEXT
 );
 CREATE TABLE lessons_learned (
-  id INTEGER PRIMARY KEY, job_number TEXT, trade TEXT, phase TEXT, category TEXT, lesson TEXT,
-  recommended_action TEXT, source_ref TEXT
+  id INTEGER PRIMARY KEY, job_number TEXT, trade TEXT, trade_hint TEXT, phase TEXT, category TEXT, kind TEXT,
+  lesson TEXT, recommended_action TEXT, buyout_related INTEGER, author TEXT, confidence TEXT, source_ref TEXT
+);
+CREATE TABLE exhibit_a (
+  id INTEGER PRIMARY KEY, job_number TEXT, subcontract_number TEXT, subcontractor TEXT, description TEXT,
+  scope_summary TEXT, item_count INTEGER, source_ref TEXT
+);
+CREATE TABLE exhibit_a_items (
+  id INTEGER PRIMARY KEY, job_number TEXT, subcontract_number TEXT, trade_description TEXT, section TEXT,
+  kind TEXT, text TEXT, source_ref TEXT
+);
+CREATE TABLE sub_evaluations (
+  id INTEGER PRIMARY KEY, job_number TEXT, subcontractor TEXT, pros TEXT, cons TEXT, source_ref TEXT
+);
+CREATE TABLE done_done (
+  job_number TEXT, anticipated_completion TEXT, anticipated_completion_raw TEXT, actual_completion TEXT,
+  actual_completion_raw TEXT, owner_approved_extension_days INTEGER, days_late_vs_anticipated INTEGER,
+  final_billing TEXT, final_billing_raw TEXT, pm_items_initialed INTEGER, pm_signed_date TEXT, source_ref TEXT
 );
 CREATE TABLE sources (
   source_ref TEXT PRIMARY KEY, system TEXT, id TEXT, path_or_endpoint TEXT, retrieved_at TEXT
@@ -398,11 +415,13 @@ def main():
     cols = [c[1] for c in db.execute("PRAGMA table_info(projects)")]
     db.executemany(f"INSERT INTO projects ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                    [[r.get(c) for c in cols] for r in rows])
+    load_tier2_docs(db, src, now)
     db.executemany("INSERT INTO sources VALUES (?,?,?,?,?)", list(sources.values()))
     # House rule: no en or em dashes in output. Source text from Procore and Box keeps them
     # in the raw cache; the index normalizes them to hyphens.
     for t in ["projects", "trade_buyouts", "bid_tab_trades", "bid_tab_bids", "bid_tab_items", "budget_lines",
-              "change_orders", "lessons_learned", "sources"]:
+              "change_orders", "lessons_learned", "sub_evaluations", "done_done", "exhibit_a", "exhibit_a_items",
+              "sources"]:
         for col, ctype in [(c[1], c[2]) for c in db.execute(f"PRAGMA table_info({t})")]:
             if ctype == "TEXT":
                 db.execute(f"UPDATE {t} SET {col} = replace(replace({col}, char(8211), '-'), char(8212), '-') "
@@ -410,7 +429,8 @@ def main():
     db.commit()
     write_xlsx(db)
     for t in ["projects", "trade_buyouts", "bid_tab_trades", "bid_tab_bids", "bid_tab_items", "budget_lines",
-              "change_orders", "lessons_learned", "sources"]:
+              "change_orders", "lessons_learned", "sub_evaluations", "done_done", "exhibit_a", "exhibit_a_items",
+              "sources"]:
         print(t, db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
 
 
@@ -461,6 +481,87 @@ def load_bid_tabs(db, src, now):
                                 v["unit_cost"], v["total"], v.get("note"), f"{ref}#{sec['cost_code']}"))
 
 
+def load_tier2_docs(db, src, now):
+    """Lessons, sub evaluations, Done Done sign-offs and closeout signals (Tier 2 pilot)."""
+    import yaml
+    from datetime import date as _date
+    from parse_lessons import AAR_PHASE, SECTION_PHASE, parse_aar, parse_done_done, parse_hcs_log, parse_numbered, tag
+    cfg = yaml.safe_load((ROOT / "config" / "tier2_docs.yaml").read_text())
+    files = ROOT / "cache" / "box" / "files"
+
+    def add_lesson(job, l, author, ref):
+        trade_hint, buyout = tag(" ".join(x for x in [l.get("lesson"), l.get("recommended_action")] if x))
+        sec = l.get("section")
+        phase = SECTION_PHASE.get(sec) if sec in SECTION_PHASE else next(
+            (ph for rx, ph in AAR_PHASE if sec and re.search(rx, sec, re.I)), None)
+        db.execute("INSERT INTO lessons_learned (job_number,trade,trade_hint,phase,category,kind,lesson,"
+                   "recommended_action,buyout_related,author,confidence,source_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (job, l.get("trades_involved"), trade_hint, phase, sec, l.get("kind"), l["lesson"],
+                    l.get("recommended_action"), buyout, author,
+                    "phase from section heading; trade_hint and buyout_related are keyword hints (low)", ref))
+
+    for d in cfg.get("docs", []):
+        f = files / f"{d['file_id']}.txt"
+        if not f.exists() or d.get("status") == "no_text" or d["type"] == "bid_tab":
+            continue
+        text = f.read_text()
+        ref = src(f"box:file:{d['file_id']}", "box", d["file_id"], d.get("path"), now)
+        if d["type"] == "lessons_hcs_log":
+            lessons, evals = parse_hcs_log(text)
+            for l in lessons:
+                add_lesson(l.get("tab_job") or d["job"], l, d.get("author"), ref)
+            for e in evals:
+                db.execute("INSERT INTO sub_evaluations (job_number,subcontractor,pros,cons,source_ref) VALUES (?,?,?,?,?)",
+                           (e.get("tab_job") or d["job"], e["subcontractor"], e.get("pros"), e.get("cons"), ref))
+        elif d["type"] == "lessons_aar":
+            for l in parse_aar(text):
+                add_lesson(d["job"], l, d.get("author"), ref)
+        elif d["type"] == "lessons_numbered":
+            for l in parse_numbered(text):
+                add_lesson(d["job"], l, d.get("author"), ref)
+        elif d["type"] == "lessons_narrative":
+            db.execute("INSERT INTO lessons_learned (job_number,category,lesson,author,confidence,source_ref) "
+                       "VALUES (?,?,?,?,?,?)", (d["job"], "narrative summary", "Narrative document; not itemized. See source.",
+                                                d.get("author"), "document-level pointer", ref))
+        elif d["type"] == "exhibit_a":
+            from parse_exhibit_a import parse as parse_exa
+            x = parse_exa(text)
+            job = x["job_number"] or d["job"]
+            db.execute("INSERT INTO exhibit_a (job_number,subcontract_number,subcontractor,description,scope_summary,"
+                       "item_count,source_ref) VALUES (?,?,?,?,?,?,?)",
+                       (job, x["subcontract_number"], x["subcontractor"], x["description"], x["scope_summary"],
+                        len(x["items"]), ref))
+            for it in x["items"]:
+                db.execute("INSERT INTO exhibit_a_items (job_number,subcontract_number,trade_description,section,kind,"
+                           "text,source_ref) VALUES (?,?,?,?,?,?,?)",
+                           (job, x["subcontract_number"], x["description"], it["section"], it["kind"], it["text"], ref))
+        elif d["type"] == "done_done":
+            r = parse_done_done(text)
+            late = None
+            if r["anticipated_completion"] and r["actual_completion"]:
+                late = (_date.fromisoformat(r["actual_completion"]) - _date.fromisoformat(r["anticipated_completion"])).days
+            job = r["job_number"] or d["job"]
+            db.execute("INSERT INTO done_done VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (job, r["anticipated_completion"], r["anticipated_completion_raw"], r["actual_completion"],
+                        r["actual_completion_raw"], r["owner_approved_extension_days"], late, r["final_billing"],
+                        r["final_billing_raw"], r["pm_items_initialed"], r["pm_signed_date"], ref))
+            if r["actual_completion"]:
+                db.execute("UPDATE projects SET substantial_completion_date=?, date_source=? WHERE job_number=?",
+                           (r["actual_completion"], f"{ref} (Done Done actual completion)", job))
+            db.execute("UPDATE projects SET done_done_found=1 WHERE job_number=?", (job,))
+
+    co = ROOT / "cache" / "box" / "tier2_closeout.json"
+    if co.exists():
+        for r in json.loads(co.read_text()):
+            db.execute("UPDATE projects SET template_version=?, closeout_layout=?, closeout_signal=?, closeout_bytes=?, "
+                       "done_done_found=COALESCE(done_done_found, ?), tiers_done=tiers_done || ', T2 pilot' "
+                       "WHERE job_number=?",
+                       (r["top_layout"], r["closeout_layout"], r["closeout_signal"], r["closeout_bytes"],
+                        1 if r["done_done_files"] else None, r["job_number"]))
+            if r["closeout_folder_id"]:
+                src(f"box:{r['closeout_folder_id']}", "box", r["closeout_folder_id"], "3. CLOSE OUT folder", now)
+
+
 README_ROWS = [
     ("What this is", "Phase A historical project index for HCS. One row per job number in the projects tab, "
                      "built from Box folder names (Tier 3) and Procore records (Tier 1)."),
@@ -479,6 +580,11 @@ README_ROWS = [
                    "Commitments or is added to each private list. "
                    "Only 72 Procore projects are visible, mostly current jobs. client_entity is unknown until "
                    "documents are read. Closeout signal and template version need per-job Box listings (Tier 2)."),
+    ("Tier 2 pilot", "20 pilot jobs (config/pilot.yaml) carry folder template, closeout signal and Done Done flags. "
+                     "Bid tab values are bid-time numbers, not contract values. Lessons-learned phase comes from the "
+                     "document's section heading; trade_hint and buyout_related are keyword hints with low confidence."),
+    ("Sensitive tabs", "sub_evaluations names subcontractors with pros and cons, and exhibit_a_items includes unit and "
+                       "labor rates. Project Bonus Worksheets are deliberately not ingested."),
     ("Sensitivity", "Contains subcontractor and owner pricing. Keep in restricted locations only. Never share "
                     "with subcontractors."),
 ]
@@ -503,7 +609,7 @@ def write_xlsx(db):
     ws.column_dimensions["A"].width = 22
     ws.column_dimensions["B"].width = 110
     for t in ["projects", "trade_buyouts", "bid_tab_trades", "bid_tab_bids", "change_orders", "lessons_learned",
-              "sources"]:
+              "sub_evaluations", "done_done", "exhibit_a", "sources"]:
         add_sheet(wb, db, t)
     wb.save(OUT / "HCS_Project_Index.xlsx")
     # Budget lines go in a companion workbook so each file stays under the 1 MB OneDrive
@@ -515,6 +621,7 @@ def write_xlsx(db):
     wb3 = Workbook()
     wb3.remove(wb3.active)
     add_sheet(wb3, db, "bid_tab_items")
+    add_sheet(wb3, db, "exhibit_a_items")
     wb3.save(OUT / "HCS_Project_Index_Bid_Tab_Items.xlsx")
 
 
