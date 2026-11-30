@@ -101,10 +101,14 @@ def main():
     cache_write("_company", "projects_v1_all", {
         "status": status, "retrieved_at": datetime.now(timezone.utc).isoformat(),
         "path": "/rest/v1.0/projects", "params": {"company_id": C, "filters[by_status]": "All"}, "data": projects})
-    st, vendors = client.get_all("/rest/v1.0/vendors", {"company_id": C})
-    cache_write("_company", "vendors", {
-        "status": st, "retrieved_at": datetime.now(timezone.utc).isoformat(),
-        "path": "/rest/v1.0/vendors", "params": {"company_id": C}, "data": vendors})
+    cached_vendors = cache_read("_company", "vendors")
+    if cached_vendors and cached_vendors.get("status") == 200 and not a.force:
+        vendors = cached_vendors["data"]
+    else:
+        st, vendors = client.get_all("/rest/v1.0/vendors", {"company_id": C})
+        cache_write("_company", "vendors", {
+            "status": st, "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "path": "/rest/v1.0/vendors", "params": {"company_id": C}, "data": vendors})
     if a.only:
         projects = [p for p in projects if p["id"] in a.only]
     print(f"{len(projects)} projects, {len(vendors) if isinstance(vendors, list) else vendors} vendors", flush=True)
