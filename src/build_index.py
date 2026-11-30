@@ -378,6 +378,13 @@ def main():
     db.executemany(f"INSERT INTO projects ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                    [[r.get(c) for c in cols] for r in rows])
     db.executemany("INSERT INTO sources VALUES (?,?,?,?,?)", list(sources.values()))
+    # House rule: no en or em dashes in output. Source text from Procore and Box keeps them
+    # in the raw cache; the index normalizes them to hyphens.
+    for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
+        for col, ctype in [(c[1], c[2]) for c in db.execute(f"PRAGMA table_info({t})")]:
+            if ctype == "TEXT":
+                db.execute(f"UPDATE {t} SET {col} = replace(replace({col}, char(8211), '-'), char(8212), '-') "
+                           f"WHERE {col} LIKE '%' || char(8211) || '%' OR {col} LIKE '%' || char(8212) || '%'")
     db.commit()
     write_xlsx(db)
     for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
