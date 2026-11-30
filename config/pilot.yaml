@@ -1,0 +1,24 @@
+# Tier 2 pilot set (CLAUDE.md build sequence step 5). Chosen 2026-11-30 for spread across
+# region, era, type and size, with Procore overlap so document extraction can be checked
+# against Procore records.
+jobs:
+  - {job: "401814", folder_id: "362138769579", why: "TX TI, large, Procore, lessons worksheet exists"}
+  - {job: "401789", folder_id: "259369079634", why: "TX BTS, very large, Procore, lessons doc exists"}
+  - {job: "401784", folder_id: "250792754002", why: "TX manufacturing, Procore, lessons slides exist"}
+  - {job: "401783", folder_id: "250794649473", why: "TX traffic signal, small infrastructure, Procore"}
+  - {job: "401715", folder_id: "125434553271", why: "TX shell, 2022-23 bucket"}
+  - {job: "401723", folder_id: "135408815666", why: "TX tenant TI, 2022-23 bucket"}
+  - {job: "401743", folder_id: "162907616423", why: "TX hangar, 2024 bucket"}
+  - {job: "401755", folder_id: "165169735332", why: "TX sitework and offsite, 2024 bucket"}
+  - {job: "401693", folder_id: "87137550774", why: "TX shell, 2021 bucket"}
+  - {job: "401749", folder_id: "153750834252", why: "TX TI, 2021 bucket, lessons live file exists"}
+  - {job: "401590", folder_id: "11000807810", why: "TX shell, older ARCHIVED root"}
+  - {job: "401552", folder_id: "11011904265", why: "TX BTS-era job, older ARCHIVED root"}
+  - {job: "403015", folder_id: "163588285270", why: "EC shell, EC archive bucket"}
+  - {job: "403024", folder_id: "345401915983", why: "EC BTS, Procore"}
+  - {job: "404011", folder_id: "135401365282", why: "NE shell, NE archive bucket"}
+  - {job: "404026", folder_id: "247787068319", why: "NE shell, Procore"}
+  - {job: "405013", folder_id: "297584653223", why: "SE shell, Procore, only visible commitments"}
+  - {job: "405009", folder_id: "185564525686", why: "SE TI, SE archive bucket"}
+  - {job: "562090", folder_id: "142967006845", why: "CA shell, CA archive bucket"}
+  - {job: "562065", folder_id: "11006714956", why: "CA BTS-era job, older ARCHIVED root"}

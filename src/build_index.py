@@ -13,6 +13,8 @@ import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -51,7 +53,22 @@ CREATE TABLE budget_lines (
 CREATE TABLE change_orders (
   id INTEGER PRIMARY KEY, job_number TEXT, level TEXT, number TEXT, title TEXT, status TEXT,
   scope TEXT, cost_code TEXT, trade TEXT, vendor TEXT, amount REAL, procore_reason TEXT,
-  cause_category TEXT, confidence TEXT, ce_series TEXT, description TEXT, date TEXT, source_ref TEXT
+  cause_category TEXT, confidence TEXT, ce_series TEXT, exclude_from_change_stats INTEGER, description TEXT,
+  date TEXT, source_ref TEXT
+);
+CREATE TABLE bid_tab_trades (
+  id INTEGER PRIMARY KEY, job_number TEXT, cost_code TEXT, trade TEXT, tab_format TEXT, baseline_label TEXT,
+  baseline_amount REAL, recommended_bidder TEXT, recommendation_source TEXT, recommended_bid REAL,
+  low_bidder TEXT, low_bid REAL, recommended_is_low INTEGER, bidder_count INTEGER, bid_date TEXT,
+  value_basis TEXT, source_ref TEXT
+);
+CREATE TABLE bid_tab_bids (
+  id INTEGER PRIMARY KEY, job_number TEXT, cost_code TEXT, trade TEXT, bidder TEXT, submitted_total REAL,
+  is_recommended INTEGER, source_ref TEXT
+);
+CREATE TABLE bid_tab_items (
+  id INTEGER PRIMARY KEY, job_number TEXT, cost_code TEXT, trade TEXT, item TEXT, bidder TEXT, unit TEXT,
+  qty REAL, unit_cost REAL, total REAL, note TEXT, source_ref TEXT
 );
 CREATE TABLE lessons_learned (
   id INTEGER PRIMARY KEY, job_number TEXT, trade TEXT, phase TEXT, category TEXT, lesson TEXT,
@@ -374,21 +391,74 @@ def main():
         r["completeness_score"] = round(sum(1 for k in scored if r.get(k) not in (None, "unknown")) / len(scored), 2)
         rows.append(r)
 
+    load_bid_tabs(db, src, now)
+    # Keep contract releases and GMP reconciliations, but mark them so change statistics can filter them out.
+    db.execute("UPDATE change_orders SET exclude_from_change_stats = "
+               "CASE WHEN cause_category = 'contract release or GMP reconciliation' THEN 1 ELSE 0 END")
     cols = [c[1] for c in db.execute("PRAGMA table_info(projects)")]
     db.executemany(f"INSERT INTO projects ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                    [[r.get(c) for c in cols] for r in rows])
     db.executemany("INSERT INTO sources VALUES (?,?,?,?,?)", list(sources.values()))
     # House rule: no en or em dashes in output. Source text from Procore and Box keeps them
     # in the raw cache; the index normalizes them to hyphens.
-    for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
+    for t in ["projects", "trade_buyouts", "bid_tab_trades", "bid_tab_bids", "bid_tab_items", "budget_lines",
+              "change_orders", "lessons_learned", "sources"]:
         for col, ctype in [(c[1], c[2]) for c in db.execute(f"PRAGMA table_info({t})")]:
             if ctype == "TEXT":
                 db.execute(f"UPDATE {t} SET {col} = replace(replace({col}, char(8211), '-'), char(8212), '-') "
                            f"WHERE {col} LIKE '%' || char(8211) || '%' OR {col} LIKE '%' || char(8212) || '%'")
     db.commit()
     write_xlsx(db)
-    for t in ["projects", "trade_buyouts", "budget_lines", "change_orders", "lessons_learned", "sources"]:
+    for t in ["projects", "trade_buyouts", "bid_tab_trades", "bid_tab_bids", "bid_tab_items", "budget_lines",
+              "change_orders", "lessons_learned", "sources"]:
         print(t, db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
+
+
+def load_bid_tabs(db, src, now):
+    """Tier 2 bid tabs listed in config/tier2_docs.yaml. Values are bid-time, not contract values."""
+    import yaml
+    from parse_bid_tab import parse
+    cfg = yaml.safe_load((ROOT / "config" / "tier2_docs.yaml").read_text())
+    for d in cfg.get("docs", []):
+        if d.get("type") != "bid_tab" or d.get("status") == "no_text":
+            continue
+        f = ROOT / "cache" / "box" / "files" / f"{d['file_id']}.txt"
+        if not f.exists():
+            continue
+        ref = src(f"box:file:{d['file_id']}", "box", d["file_id"], d.get("path"), now)
+        data = parse(f.read_text())
+        bid_date = (data["meta"].get("Date") or "").replace("Generated Date:", "").strip() or None
+        for sec in data["sections"]:
+            base = sec["columns"][0][1]
+            bids = {k: v for k, v in sec["submitted"].items() if k != base}
+            valid = {k: v for k, v in bids.items() if v}
+            low = min(valid, key=valid.get) if valid else None
+            rec, rsrc = sec["recommendation"], "bid tab HCS Recommendation row" if sec["recommendation"] else None
+            if not rec and d.get("award_hint") and d["award_hint"] in bids:
+                rec, rsrc = d["award_hint"], "subcontractor folder name (low confidence)"
+            rec_full = next((b for b in bids if rec and (b == rec or b.lower().startswith(rec.lower()))), rec)
+            base_amt = sec["submitted"].get(base) or sec["budget_amount"] or None
+            db.execute("INSERT INTO bid_tab_trades (job_number,cost_code,trade,tab_format,baseline_label,"
+                       "baseline_amount,recommended_bidder,recommendation_source,recommended_bid,low_bidder,low_bid,"
+                       "recommended_is_low,bidder_count,bid_date,value_basis,source_ref) VALUES "
+                       "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (d["job"], sec["cost_code"], sec["trade"], sec["format"], base, base_amt or None, rec_full, rsrc,
+                        (bids.get(rec_full) or None) if rec_full in bids else (sec["bid_amount"] or None), low,
+                        valid.get(low), (int(rec_full == low) if rec_full and low else None), len(valid), bid_date,
+                        "bid-time value from bid tab; not a contract value", f"{ref}#{sec['cost_code']}"))
+            for b, v in bids.items():
+                db.execute("INSERT INTO bid_tab_bids (job_number,cost_code,trade,bidder,submitted_total,is_recommended,"
+                           "source_ref) VALUES (?,?,?,?,?,?,?)",
+                           (d["job"], sec["cost_code"], sec["trade"], b, v or None, int(b == rec_full),
+                            f"{ref}#{sec['cost_code']}"))
+            for it in sec["items"]:
+                for b, v in it["values"].items():
+                    if v["total"] is None and v["qty"] is None and not v.get("note"):
+                        continue
+                    db.execute("INSERT INTO bid_tab_items (job_number,cost_code,trade,item,bidder,unit,qty,unit_cost,"
+                               "total,note,source_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                               (d["job"], sec["cost_code"], sec["trade"], it["name"], b, v["unit"], v["qty"],
+                                v["unit_cost"], v["total"], v.get("note"), f"{ref}#{sec['cost_code']}"))
 
 
 README_ROWS = [
@@ -432,7 +502,8 @@ def write_xlsx(db):
         c.alignment = Alignment(wrap_text=True, vertical="top")
     ws.column_dimensions["A"].width = 22
     ws.column_dimensions["B"].width = 110
-    for t in ["projects", "trade_buyouts", "change_orders", "lessons_learned", "sources"]:
+    for t in ["projects", "trade_buyouts", "bid_tab_trades", "bid_tab_bids", "change_orders", "lessons_learned",
+              "sources"]:
         add_sheet(wb, db, t)
     wb.save(OUT / "HCS_Project_Index.xlsx")
     # Budget lines go in a companion workbook so each file stays under the 1 MB OneDrive
@@ -441,6 +512,10 @@ def write_xlsx(db):
     wb2.remove(wb2.active)
     add_sheet(wb2, db, "budget_lines")
     wb2.save(OUT / "HCS_Project_Index_Budget_Lines.xlsx")
+    wb3 = Workbook()
+    wb3.remove(wb3.active)
+    add_sheet(wb3, db, "bid_tab_items")
+    wb3.save(OUT / "HCS_Project_Index_Bid_Tab_Items.xlsx")
 
 
 def add_sheet(wb, db, t):

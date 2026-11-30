@@ -8,3 +8,5 @@ ledger/
 *.har
 __pycache__/
 *.pyc
+# Tier 2 doc map names vendors and awards: keep local
+config/tier2_docs.yaml
